@@ -1,6 +1,13 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  EntryRow,
+  FollowUp,
+  ModuleMeta,
+  OverviewResult,
+  PageResult,
+} from '@/data/types'
 import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
@@ -31,18 +38,23 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
+  const domain = domainFor(key)
+  const missing = domain.validate(values)
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
   const rows = listRows(key)
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
+  const now = Date.now()
   const entry: EntryRow = {
     id,
     ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
+    createdAt: now,
+    updatedAt: now,
+    ...(domain.initialPatch?.(values) ?? {}),
   }
   saveRows(key, [...rows, entry])
   return { ok: true, message: `${meta.entity}已登记` }
@@ -50,7 +62,8 @@ export function createEntry(key: string, values: Record<string, string>): Action
 
 export function runAction(key: string, id: number, action: string): ActionResult {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const domain = domainFor(key)
+  const target = domain.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -66,22 +79,102 @@ export function runAction(key: string, id: number, action: string): ActionResult
       return { ok: false, message: hold.message }
     }
   }
+  const context = { rows, all: allRows(), currentKey: key }
+  const blocked = domain.guardAction?.(rows[index], action, context)
+  if (blocked) {
+    return { ok: false, message: blocked }
+  }
+  const resolved = domain.resolveAction?.(rows[index], action, context)
+  if (resolved?.error) {
+    return { ok: false, message: resolved.error }
+  }
+  const resolvedTarget = resolved?.target ?? target
   const lastStatus = meta.statuses[meta.statuses.length - 1]
+  const patch = {
+    ...(domain.patchAction?.(rows[index], action, context) ?? {}),
+    ...(resolved?.patch ?? {}),
+  }
   const updated: EntryRow = {
     ...rows[index],
-    status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+    ...patch,
+    status: resolvedTarget,
+    pending: resolvedTarget !== lastStatus && resolvedTarget !== '已确认',
+    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb))
+      || resolvedTarget === '已退回',
+    updatedAt: Date.now(),
   }
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  const followUps = domain.afterAction?.(updated, action, resolvedTarget, context)
+  applyFollowUps(followUps)
+  return { ok: true, message: `${meta.entity}已${action}，当前状态「${resolvedTarget}」` }
+}
+
+function applyFollowUps(followUps: FollowUp[] | undefined): void {
+  for (const item of followUps ?? []) {
+    const rows = listRows(item.key)
+    if (item.kind === 'append') {
+      const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
+      saveRows(item.key, [...rows, { ...item.row, id }])
+      continue
+    }
+    const index = rows.findIndex((row) => Number(row.id) === item.id)
+    if (index < 0) continue
+    const next = [...rows]
+    next[index] = {
+      ...rows[index],
+      ...item.patch,
+      status: item.status ?? rows[index].status,
+      updatedAt: Date.now(),
+    }
+    saveRows(item.key, next)
+  }
 }
 
 export function resetModule(key: string): PageResult {
   resetRows(key)
   return listEntries(key)
+}
+
+/** 更正一条已有记录。领域模块可拒绝字段自相矛盾的更正，或保留原号重开。 */
+export function correctEntry(
+  key: string,
+  id: number,
+  values: Record<string, string>,
+): ActionResult {
+  const meta = moduleMeta(key)
+  const domain = domainFor(key)
+  const rows = listRows(key)
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) {
+    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+  }
+  const context = { rows, all: allRows(), currentKey: key }
+  let patch: Partial<EntryRow>
+  let followUps: FollowUp[] | undefined
+  if (domain.correctEntry) {
+    const outcome = domain.correctEntry(rows[index], values, context)
+    if (!outcome.ok) return { ok: false, message: outcome.message }
+    patch = outcome.patch
+    followUps = outcome.followUps
+  } else {
+    patch = Object.fromEntries(
+      meta.fields
+        .filter((field) => values[field] !== undefined)
+        .map((field) => [field, String(values[field]).trim()]),
+    )
+  }
+  const next = [...rows]
+  next[index] = {
+    ...rows[index],
+    ...patch,
+    pending: true,
+    updatedAt: Date.now(),
+  }
+  saveRows(key, next)
+  applyFollowUps(followUps)
+  return { ok: true, message: `${meta.entity}已更正并重开` }
 }
 
 function csvCell(value: unknown): string {

@@ -1,3 +1,4 @@
+import type { DomainApi } from '@/data/types'
 import * as plot from './plot'
 import * as quadrat from './quadrat'
 import * as soil from './soil'
@@ -36,10 +37,10 @@ const DOMAINS = {
   restoration,
   carbon,
   summary,
-}
+} satisfies Record<string, DomainApi>
 
-export function domainFor(key: string) {
-  const domain = DOMAINS[key as keyof typeof DOMAINS]
+export function domainFor(key: string): DomainApi {
+  const domain = DOMAINS[key as keyof typeof DOMAINS] as DomainApi | undefined
   if (!domain) throw new Error(`没有登记名为 ${key} 的本地领域模块`)
   return domain
 }
